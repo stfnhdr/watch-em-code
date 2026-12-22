@@ -5,14 +5,24 @@ const fs = require('fs')
 const path = require('path')
 const { ACTIVE_MS } = require('./config')
 const { GIT_IDLE_MS, GIT_BUSY_MS, GIT_SETTLE_MS, getGitVersion, git, findRepos, textAt } = require('./git')
-const { sessions, diffChange, headContents, emitChanges } = require('./sessions')
+const { sessions, diffChange, pairRenames, noteFile, headsMoved, emitChanges } = require('./sessions')
 const { readText } = require('./text')
 const { ignored } = require('./ignore')
-const { broadcast } = require('./bus')
+const { repoFor } = require('./repos')
+
+/**
+ * Does another Claude session already know this file exactly as it is now?
+ * Then that session made the change (through its log, or it was found there):
+ * sessions sharing a repo must not show each other's edits as "via shell".
+ */
+function knownElsewhere(s, file, text) {
+  for (const o of sessions.values()) if (o !== s && o.kind !== 'folder' && o.contents.get(file) === text) return true
+  return false
+}
 
 async function scanRepo(s, root, sink) {
   let st = s.git.repos.get(root)
-  if (!st) s.git.repos.set(root, (st = { head: '', dirty: new Set(), ready: false }))
+  if (!st) s.git.repos.set(root, (st = { head: '', dirty: new Set(), ready: false, seen: 0 }))
   const status = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
   if (status === null) return
   const head = ((await git(root, ['rev-parse', '--verify', '-q', 'HEAD'])) || '').trim()
@@ -41,7 +51,7 @@ async function scanRepo(s, root, sink) {
     // repo), and leave out what .gitignore misses (.DS_Store, node_modules …)
     if (s.kind === 'folder' && (ignored(rel) || !file.startsWith(s.cwd + path.sep))) continue
     if (!st.ready) {
-      if (dirty.has(rel)) s.contents.set(file, readText(file) ?? null) // baseline only
+      if (dirty.has(rel)) noteFile(s, file, readText(file)) // baseline only
       continue
     }
     let mtime = 0
@@ -55,14 +65,20 @@ async function scanRepo(s, root, sink) {
     }
     const after = readText(file)
     const known = s.contents.has(file)
-    let before = known ? s.contents.get(file) : await textAt(root, st.head || head, rel)
-    if (!known && s.changes.some(c => c.filePath === file)) {
+    if (!known && s.latest && s.latest.has(file)) {
       // Edited through the log already, but without a known version: just remember it.
-      s.contents.set(file, after ?? null)
+      noteFile(s, file, after)
       continue
     }
+    if (s.kind !== 'folder' && typeof after === 'string' && (!known || s.contents.get(file) !== after) && knownElsewhere(s, file, after)) {
+      s.contents.set(file, after)
+      continue
+    }
+    const before = known ? s.contents.get(file) : await textAt(root, st.head || head, rel)
     const gitChange = diffChange(s, file, before, after, {
-      ts: mtime || now,
+      // When it happened: the file's own time – unless that is older than our
+      // last look (a file moved or copied in keeps its old date): then now.
+      ts: mtime && mtime >= st.seen - GIT_SETTLE_MS ? mtime : now,
       repo: root,
       // In a watched folder every change is just a change; in a Claude session
       // it means the agent went around its Edit/Write tools ("via shell").
@@ -76,7 +92,8 @@ async function scanRepo(s, root, sink) {
   st.dirty = dirty
   st.head = head
   st.ready = true
-  if (committed) broadcast(2, 'heads', { sessionId: s.id, heads: headContents(s, root) })
+  st.seen = now
+  if (committed) headsMoved(root, false) // new committed versions for every tab with files in this repo
 }
 
 async function gitScan(s, roots) {
@@ -84,6 +101,7 @@ async function gitScan(s, roots) {
   try {
     const fresh = []
     for (const root of roots) await scanRepo(s, root, fresh)
+    pairRenames(s, fresh)
     emitChanges(s, fresh)
   } catch (e) {
     console.error('git scan failed:', e.message)
@@ -103,7 +121,11 @@ function gitFallbackTick() {
   for (const s of logSessions.sort((a, b) => a.mtime - b.mtime)) {
     if (!s.cwd || now - s.mtime >= ACTIVE_MS) continue
     if (now - s.git.found > 60000) {
-      s.git.roots = findRepos(s.cwd)
+      // the project's repos, plus the one the agent is in right now (a worktree, a folder elsewhere)
+      const roots = new Set(findRepos(s.cwd))
+      const here = s.here && s.here !== s.cwd ? repoFor(s.here) : null
+      if (here) roots.add(here)
+      s.git.roots = [...roots]
       s.git.found = now
     }
     for (const r of s.git.roots) owner.set(r, s)

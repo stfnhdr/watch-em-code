@@ -4,11 +4,11 @@
 const fs = require('fs')
 const path = require('path')
 const { PROJECTS, ACTIVE_MS, MAX_SESSIONS, MAX_AFTER } = require('./config')
-const { applyPatch, lineDiff } = require('./diff')
+const { applyPatch, unapplyPatch, lineDiff } = require('./diff')
 const { normText, normLine, displayPath } = require('./text')
 const { repoFor, checkRepos } = require('./repos')
 const { committedText } = require('./git')
-const { sessions, nextSeq, rememberBase, sessionInfo, snapshotV2, primary, snapshotV1, emitChanges } = require('./sessions')
+const { sessions, nextSeq, rememberBase, relFor, sessionInfo, keepLatest, scheduleReset, primary, snapshotV1, emitChanges } = require('./sessions')
 const { broadcast } = require('./bus')
 
 // ---------------------------------------------------------------------------
@@ -149,7 +149,9 @@ function toChange(entry, seq) {
 function addSession(info) {
   const s = {
     ...info,
-    cwd: '',
+    cwd: '', // where the session started: its project folder, for good
+    here: '', // where the agent is now (cd, worktrees)
+    prompt: '', // the first thing the user asked
     title: sessionTitle(info),
     changes: [],
     logs: new Map(),
@@ -162,8 +164,9 @@ function addSession(info) {
   sessions.set(s.id, s)
   const fresh = []
   for (const file of [s.file, ...subagentLogs(s)]) readNew(s, file, fresh)
-  fresh.sort((a, b) => a.ts - b.ts)
+  settle(s, fresh, false)
   s.changes = fresh
+  keepLatest(s, fresh)
   return s
 }
 
@@ -181,29 +184,99 @@ function matches(text, hunks) {
   return true
 }
 
+/** The file on disk – but only if it is the result of this change. */
+function fromDisk(file, hunks) {
+  try {
+    if (fs.statSync(file).size > MAX_AFTER) return null
+    const disk = normText(fs.readFileSync(file, 'utf8'))
+    return matches(disk, hunks) ? disk : null
+  } catch {
+    return null
+  }
+}
+
+function count(c) {
+  c.added = c.removed = 0
+  for (const h of c.hunks)
+    for (const l of h.lines) {
+      if (l[0] === '+') c.added++
+      else if (l[0] === '-') c.removed++
+    }
+}
+
 /**
- * Some entries don't contain the old content (originalFile = null).
- * Then carry the last known version forward or, as a last resort,
- * read the file from disk – but only if it matches the change.
+ * Works out the file contents for changes just read from the logs, file by
+ * file, and puts them in order.
+ *
+ * Most entries only carry a patch, not the file. The content after a change
+ * is then the last version we know plus that patch – or, if we never saw the
+ * file, what's on disk now. Several edits of one file often arrive in one go
+ * (a few quick edits; a whole session read at start), and then the disk shows
+ * the state after the last of them: that one is taken from disk and the
+ * earlier ones are worked out backwards, patch by patch. Patches are only
+ * applied where they fit exactly, so a content is either right or unknown.
  */
-function fillAfter(s, c) {
-  if (c.after === null) {
-    const prev = s.contents.get(c.filePath)
-    if (typeof prev === 'string') {
-      const next = applyPatch(prev, c.hunks)
-      if (next !== null && matches(next, c.hunks)) c.after = next
+function settle(s, fresh, live) {
+  fresh.sort((a, b) => a.ts - b.ts)
+  const byFile = new Map()
+  for (const c of fresh) {
+    c.id = nextSeq()
+    if (!byFile.has(c.filePath)) byFile.set(c.filePath, [])
+    byFile.get(c.filePath).push(c)
+  }
+  for (const [file, list] of byFile) {
+    const seen = s.contents.get(file)
+    const known = typeof seen === 'string' ? seen : null // the version before these changes, if we have it
+    let prev = known
+    // Forwards: from the last version we know.
+    for (const c of list) {
+      if (c.needsBase) {
+        // A whole-file write without the old content: diff against the last
+        // version we know. git HEAD only for changes happening now – for old
+        // history HEAD may already be newer.
+        const old = prev !== null ? prev : live ? committedText(file) : null
+        if (typeof old === 'string' && typeof c.after === 'string') {
+          c.hunks = lineDiff(old, c.after)
+          count(c)
+          c.needsBase = false
+          if (c.before === null) c.before = old
+        }
+      }
+      if (c.after === null && prev !== null && !c.needsBase) c.after = applyPatch(prev, c.hunks)
+      if (c.after !== null && c.after.length > MAX_AFTER) c.after = null
+      prev = c.after
+    }
+    // Backwards: from the file on disk, through the patches.
+    const last = list[list.length - 1]
+    if (last.after === null && !last.needsBase) last.after = fromDisk(file, last.hunks)
+    for (let k = list.length - 2; k >= 0; k--) {
+      const next = list[k + 1]
+      // not across a new file (it may have been deleted in between) or a write whose old content is unknown
+      if (list[k].after === null && typeof next.after === 'string' && next.kind !== 'create' && !next.needsBase)
+        list[k].after = unapplyPatch(next.after, next.hunks)
+    }
+
+    // Content before the first of them, for the session diff: what the log
+    // says, else the content after it with its patch taken back out (exact),
+    // else the last version we knew. Not that one first: a look at the repo
+    // may have seen the file between the edit and its log line – then the
+    // "last version we knew" already contains the edit.
+    const first = list[0]
+    let before = typeof first.before === 'string' ? first.before : null
+    if (before === null && typeof first.after === 'string' && first.kind !== 'create' && !first.needsBase) before = unapplyPatch(first.after, first.hunks)
+    if (before === null) before = known
+    rememberBase(s, first, before, live)
+
+    if (typeof last.after === 'string') s.contents.set(file, last.after)
+    else s.contents.delete(file)
+    const repo = repoFor(path.dirname(file))
+    for (const c of list) {
+      c.repo = repo
+      delete c.needsBase
+      delete c.before
     }
   }
-  if (c.after === null) {
-    try {
-      if (fs.statSync(c.filePath).size <= MAX_AFTER) {
-        const disk = normText(fs.readFileSync(c.filePath, 'utf8'))
-        if (matches(disk, c.hunks)) c.after = disk
-      }
-    } catch {}
-  }
-  if (c.after !== null) s.contents.set(c.filePath, c.after)
-  else s.contents.delete(c.filePath)
+  return fresh
 }
 
 /**
@@ -231,11 +304,54 @@ function countTools(s, entry) {
   }
 }
 
-/** Reads new complete lines of a log file. */
-function readNew(s, file, sink, live = false) {
+/** What the user typed, if this log entry is a prompt (not a tool result or something the app added). */
+function firstPrompt(e) {
+  if (!e || e.type !== 'user' || e.isMeta || !e.message) return ''
+  const c = e.message.content
+  const text = typeof c === 'string' ? c : Array.isArray(c) ? (c.find(x => x && x.type === 'text') || {}).text : ''
+  if (typeof text !== 'string' || !text || text.startsWith('<') || text.startsWith('Caveat:')) return ''
+  return text.replace(/\s+/g, ' ').trim().slice(0, 90)
+}
+
+/** One log line: where the agent is, which tools it used, and the change it made (if any). */
+function readLine(s, line, sink) {
+  if (!line.includes('toolUseResult') && !line.includes('"cwd"')) return
+  let entry
+  try {
+    entry = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (!entry || typeof entry !== 'object') return
+  if (typeof entry.cwd === 'string' && entry.cwd) {
+    // The project is where the session started. The agent moves around (cd,
+    // worktrees) – the tab's name and the files' paths must not move with it.
+    if (!s.cwd) s.cwd = entry.cwd
+    if (!entry.isSidechain && entry.cwd !== s.here) {
+      s.here = entry.cwd
+      s.git.found = 0 // maybe a repo we don't scan yet (a worktree): look again
+    }
+  }
+  if (!s.started && entry.timestamp) s.started = Date.parse(entry.timestamp) || 0
+  if (!s.prompt && !entry.isSidechain) s.prompt = firstPrompt(entry)
+  countTools(s, entry)
+  const change = toChange(entry, 0)
+  if (change) {
+    change.rel = relFor(s, change.filePath)
+    sink.push(change)
+  } else if (entry.toolUseResult) s.git.wanted = true // a tool finished that may have changed files
+}
+
+const READ_CHUNK = 8 * 1024 * 1024
+
+/**
+ * Reads new complete lines of a log file. Changes go to `sink` as they are in
+ * the log; settle() works out their file contents afterwards.
+ */
+function readNew(s, file, sink) {
   let log = s.logs.get(file)
   if (!log) {
-    log = { offset: 0, rest: '' }
+    log = { offset: 0, rest: null }
     s.logs.set(file, log)
   }
   let size
@@ -246,51 +362,33 @@ function readNew(s, file, sink, live = false) {
   }
   if (size < log.offset) {
     log.offset = 0
-    log.rest = ''
+    log.rest = null
   }
   if (size === log.offset) return
 
-  const fd = fs.openSync(file, 'r')
+  let fd
   try {
-    const len = size - log.offset
-    const buf = Buffer.alloc(len)
-    fs.readSync(fd, buf, 0, len, log.offset)
-    log.offset = size
-    const lines = (log.rest + buf.toString('utf8')).split('\n')
-    log.rest = lines.pop() // keep the incomplete last line
-    for (const line of lines) {
-      if (!line.includes('toolUseResult') && !line.includes('"cwd"')) continue
-      let entry
-      try {
-        entry = JSON.parse(line)
-      } catch {
-        continue
-      }
-      if (typeof entry.cwd === 'string' && (!entry.isSidechain || !s.cwd)) s.cwd = entry.cwd
-      if (!s.started && entry.timestamp) s.started = Date.parse(entry.timestamp) || 0
-      countTools(s, entry)
-      const change = toChange(entry, nextSeq())
-      if (change) {
-        let prev = s.contents.get(change.filePath)
-        // git HEAD only for changes happening now – for old history HEAD may already be newer
-        if (change.needsBase && typeof prev !== 'string' && live) prev = committedText(change.filePath)
-        if (change.needsBase && typeof prev === 'string' && typeof change.after === 'string') {
-          change.hunks = lineDiff(prev, change.after)
-          change.added = change.removed = 0
-          for (const h of change.hunks)
-            for (const l of h.lines) {
-              if (l[0] === '+') change.added++
-              else if (l[0] === '-') change.removed++
-            }
-        }
-        delete change.needsBase
-        rememberBase(s, change, change.before ?? (typeof prev === 'string' ? prev : null), live)
-        delete change.before
-        fillAfter(s, change)
-        change.repo = repoFor(path.dirname(change.filePath))
-        sink.push(change)
-      } else if (entry.toolUseResult) s.git.wanted = true // a tool finished that may have changed files
+    fd = fs.openSync(file, 'r')
+  } catch {
+    return // gone or not readable right now: try again next time
+  }
+  try {
+    // In pieces: a log can have hundreds of MB. Lines are cut as bytes, so a
+    // character that sits across two pieces (or isn't written completely yet)
+    // stays whole.
+    const buf = Buffer.allocUnsafe(Math.min(READ_CHUNK, size - log.offset))
+    while (log.offset < size) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - log.offset), log.offset)
+      if (n <= 0) break
+      log.offset += n
+      const data = log.rest ? Buffer.concat([log.rest, buf.subarray(0, n)]) : buf.subarray(0, n)
+      const end = data.lastIndexOf(10)
+      log.rest = end + 1 < data.length ? Buffer.from(data.subarray(end + 1)) : null // keep the incomplete last line
+      if (end < 0) continue
+      for (const line of data.toString('utf8', 0, end).split('\n')) readLine(s, line, sink)
     }
+  } catch (e) {
+    console.error(`Could not read ${file}:`, e.message)
   } finally {
     fs.closeSync(fd)
   }
@@ -299,14 +397,41 @@ function readNew(s, file, sink, live = false) {
 function poll() {
   for (const s of sessions.values()) {
     if (s.kind === 'folder') continue // watched folders have no log
-    const fresh = []
-    for (const file of [s.file, ...subagentLogs(s)]) readNew(s, file, fresh, true)
-    emitChanges(s, fresh)
+    try {
+      const fresh = []
+      for (const file of [s.file, ...subagentLogs(s)]) readNew(s, file, fresh)
+      emitChanges(s, settle(s, fresh, true))
+    } catch (e) {
+      console.error('Reading a session log failed:', e.message)
+    }
   }
 }
 
 /** Sessions the user opened by hand ("+" in the tab bar): watched even when old. */
 const pinned = new Set()
+
+/**
+ * Logs waiting to be read. A long session's log takes a moment; reading them
+ * one per turn keeps the server answering in between (the page reopens all its
+ * tabs at once after a restart).
+ */
+const loading = new Map() // id -> log file info
+let loadingNext = false
+function loadNext() {
+  loadingNext = false
+  const [id, f] = loading.entries().next().value || []
+  if (id === undefined) return
+  loading.delete(id)
+  try {
+    if (!sessions.has(id)) addSession(f)
+  } catch (e) {
+    console.error('Reading a session log failed:', e.message)
+  }
+  if (loading.size) {
+    loadingNext = true
+    setImmediate(loadNext)
+  } else scheduleReset() // all there: one rebuild for the page
+}
 
 let lastPrimary = null
 function scan() {
@@ -322,25 +447,25 @@ function scan() {
       sessions.delete(id)
       changed = true
     }
+  for (const id of [...loading.keys()]) if (!wantedIds.has(id)) loading.delete(id)
   for (const f of wanted) {
     const s = sessions.get(f.id)
-    if (!s) {
-      addSession(f)
-      changed = true
-    } else {
-      if (s.mtime !== f.mtime) {
-        s.mtime = f.mtime
-        broadcast(2, 'session', sessionInfo(s))
-      }
+    if (!s) loading.set(f.id, f)
+    else {
       const title = sessionTitle(s)
-      if (title !== s.title) {
+      if (s.mtime !== f.mtime || title !== s.title) {
+        s.mtime = f.mtime
         s.title = title
         broadcast(2, 'session', sessionInfo(s))
       }
     }
   }
+  if (loading.size && !loadingNext) {
+    loadingNext = true
+    setImmediate(loadNext)
+  }
   checkRepos()
-  if (changed) broadcast(2, 'reset', snapshotV2())
+  if (changed) scheduleReset()
 
   const p = primary()
   if (p && p !== lastPrimary) {
@@ -375,17 +500,13 @@ function sessionHead(f) {
         continue
       }
       if (!head.cwd && typeof e.cwd === 'string') head.cwd = e.cwd
-      if (!head.prompt && e.type === 'user' && !e.isMeta && e.message) {
-        const c = e.message.content
-        const text = typeof c === 'string' ? c : Array.isArray(c) ? (c.find(x => x && x.type === 'text') || {}).text : ''
-        if (text && !text.startsWith('<') && !text.startsWith('Caveat:')) head.prompt = text.replace(/\s+/g, ' ').trim().slice(0, 90)
-      }
+      if (!head.prompt) head.prompt = firstPrompt(e)
     }
   } catch {
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
   }
-  if (head.cwd) headCache.set(f.id, head) // retry later if the log is still empty
+  if (head.cwd && head.prompt) headCache.set(f.id, head) // retry later while the log is still (nearly) empty
   return head
 }
 
@@ -407,4 +528,4 @@ function sessionList() {
     })
 }
 
-module.exports = { listSessionFiles, subagentLogs, sessionTitle, toChange, addSession, readNew, poll, pinned, scan, sessionList }
+module.exports = { listSessionFiles, subagentLogs, sessionTitle, toChange, addSession, readNew, settle, poll, pinned, scan, sessionList }

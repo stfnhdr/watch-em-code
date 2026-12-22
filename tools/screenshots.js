@@ -286,8 +286,12 @@ async function main() {
     const go = async settings => {
       await page.send('Page.navigate', { url })
       await sleep(800)
-      const all = { dwell: 0, marks: 'session', compare: 'session', autoClose: false, avatar: 'junior', ...settings }
-      await page.send('Runtime.evaluate', { expression: `localStorage.setItem('whc.settings', ${JSON.stringify(JSON.stringify(all))})` })
+      const all = { dwell: 0, scope: 'session', autoClose: false, avatar: 'junior', ...settings }
+      // settings are kept by the server (see server/prefs.js): set them there, then load the page with them
+      await page.send('Runtime.evaluate', {
+        expression: `fetch('/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Watch': '1' }, body: JSON.stringify({ 'whc.settings': ${JSON.stringify(JSON.stringify(all))} }) }).then(r => r.ok)`,
+        awaitPromise: true,
+      })
       await page.send('Page.reload')
       await sleep(2200)
       await js("typeof toggleStatus === 'function' && toggleStatus(false)")
@@ -307,7 +311,7 @@ async function main() {
     // 1. Editor, dark, inline – caught mid-change with the Pixel Junior talking.
     //    The demo files were all created in this session, so "whole session" would
     //    mark everything – show the edit that is happening instead.
-    await go({ view: 'editor', theme: 'dark', diff: 'inline', buddy: true, marks: 'latest' })
+    await go({ view: 'editor', theme: 'dark', diff: 'inline', buddy: true, scope: 'edit' })
     liveChange()
     await sleep(1500)
     await page.send('Runtime.evaluate', { expression: "document.querySelector('.bubble').textContent = 'A TODO. Future you will love that.'; document.querySelector('.bubble').classList.add('show')" })
@@ -315,7 +319,7 @@ async function main() {
     await shot('editor-dark.png')
 
     // 2. Side by side, dark
-    await go({ view: 'editor', theme: 'dark', diff: 'split', buddy: true, marks: 'latest' })
+    await go({ view: 'editor', theme: 'dark', diff: 'split', buddy: true, scope: 'edit' })
     await shot('side-by-side-dark.png')
 
     // 3. Cards, light
@@ -352,7 +356,7 @@ async function main() {
     const site = path.join(HOME, 'projects', 'landing-page')
     fs.mkdirSync(site, { recursive: true })
     fs.writeFileSync(path.join(site, 'index.html'), SITE_HTML)
-    await go({ view: 'editor', theme: 'light', diff: 'inline', buddy: true, marks: 'latest' })
+    await go({ view: 'editor', theme: 'light', diff: 'inline', buddy: true, scope: 'edit' })
     await js(`watchFolder(${JSON.stringify(site)})`) // what "+ → paste a path" does
     await sleep(1500)
     fs.writeFileSync(path.join(site, 'index.html'), SITE_HTML.replace('<p>Ship faster.</p>', '<p>Ship faster.</p>\n    <p class="tagline">Now with folders – watch any agent, or none.</p>\n    <a class="cta" href="#download">Download</a>'))

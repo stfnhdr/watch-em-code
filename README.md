@@ -73,9 +73,11 @@ folder is remembered as it was when you started watching. Close the tab to stop 
 - **What really changed, like `git diff`.** Each file shows everything that changed in it as
   *one* diff – several edits combined. Tree, cards and the bar above the file show the net +/−.
   The newest edit is still the one that animates.
-- **Compare with session start or last commit.** By default you see what the whole session did.
-  Switch to *Last commit* and each repo compares against its latest commit – exactly like VS Code;
-  commits are picked up automatically.
+- **Compare with the session start, the last commit or the previous edit.** By default you see
+  what the whole session did. Switch to *Last commit* and each repo compares against its latest
+  commit – exactly like VS Code; commits are picked up automatically. *Previous edit* shows only
+  the newest edit. A file with nothing left to show (committed, or changed back) gets a ✓ instead
+  of its +/−.
 - **↺ Reset.** Long session, then a PR, then review comments? Click *Reset* (or press `c`) and
   the tab only shows what changes from now on. Nothing is deleted – the orange *since …* pill
   brings everything back.
@@ -84,13 +86,15 @@ folder is remembered as it was when you started watching. Close the tab to stop 
 
 ### Many tabs
 
-- **Every Claude session and every watched folder gets a tab.** A pulsing dot tells you which one
-  is currently busy rewriting your life.
+- **Every Claude session and every watched folder gets a tab.** A session gets its tab with its
+  first change – sessions that only talk stay out of the way. A pulsing dot tells you which one
+  is currently busy rewriting your life. Tabs of one project sit side by side.
 - **+ opens a folder or an older Claude session** – your 40 most recent ones, with title or first
   prompt.
 - **Session tabs stay open** until you close them (or set *Close idle tabs → After 1 h*), and come
-  back by themselves when that session gets busy again. Folder tabs stay until you close them –
-  even across restarts.
+  back by themselves when that session changes a file again. Folder tabs stay until you close
+  them – with everything they show, even across restarts. (Closing one stops watching and forgets
+  its changes, so a tab that has some asks first.)
 - **Resizable file tree.** Drag its edge; double-click resets it.
 
 ### Live with it
@@ -150,8 +154,7 @@ Off*. They won't take it personally. (They will.)
 |---|---|
 | **View** | Editor or Cards |
 | **Diff** | New, Inline or Side by side |
-| **Marks** | *Whole session* – everything that changed in a file; *Latest edit* – only the newest edit |
-| **Compare with** | *Session start* or *Last commit* (like VS Code) |
+| **Compare with** | *Session start* – everything that changed in a file; *Last commit* – like VS Code; *Previous edit* – only the newest edit |
 | **Show each change** | how long a change stays on screen before the next one, 0–10 s |
 | **Close idle tabs** | *Never* or *After 1 h* without activity |
 | **Theme** | Light, Dark or System |
@@ -241,10 +244,13 @@ Watch 'Em Code:
 **Watched folders.** The folder is watched with the operating system's file events (`fs.watch`).
 Inside git repos, a change makes it ask `git status` what changed and diff that against the last
 version it knew – `.gitignore` applies, and a few usual suspects (`.DS_Store`, `node_modules`,
-`dist`, editor temp files …) are left out on top. Outside git, every text file is remembered when
-watching starts (up to 5,000 files), and changes are diffed against that. Like with sessions,
-only what changes *after* you start watching shows up. The list of folders is kept in
-`~/.watch-em-code/folders.json`.
+`dist`, editor temp files …) are left out on top. Outside git (or without git), every text file
+is remembered when watching starts (up to 5,000 files), and changes are diffed against that. Like
+with sessions, only what changes *after* you start watching shows up. Images and other files that
+aren't text show up as changed, without content. A file moved inside a repo shows as renamed.
+
+`~/.watch-em-code/` holds the list of folders, what their tabs show, and your settings – so the
+app, a browser window and a restart all see the same.
 
 It listens on `127.0.0.1` only. Your code, logs and sessions never leave your machine, nothing
 is uploaded, nothing is "synced to the cloud for a better experience". Endpoints that change
@@ -263,9 +269,10 @@ locally, so every new version looks like a new app to it.
 
 **Shell edits (Claude sessions):** if the agent changes files via shell commands (`sed`, scripts,
 MCP tools …), there's no diff in the log. So after every tool call (and every 8 s while a session
-is busy) the server runs `git status` in the session's repos – nested subrepos included – and
-diffs changed files against the last version it knew. Uncommitted work that was already there
-when it started is left alone. Outside git repos, or in `.gitignore`d files, shell edits stay
+is busy) the server runs `git status` in the session's repos – nested subrepos and the worktree
+the agent is in included – and diffs changed files against the last version it knew. Uncommitted
+work that was already there when it started is left alone, and so is what another session in the
+same repo already showed as its own edit. Outside git repos, or in `.gitignore`d files, shell edits stay
 invisible in session tabs – the agent's last alibi. (Watch the folder instead and they show up.)
 
 **Optional – finer diffs:** shell edits show up as one change per command, while Claude's own
@@ -283,7 +290,7 @@ Prefer the Edit/Write tools over shell commands (sed, echo >, heredocs, scripts)
 | `WHC_PORT`            | Different port (default `4777`)       |
 | `WHC_NO_OPEN=1`       | Don't open a window                   |
 | `WHC_BROWSER=default` | Default browser instead of app window |
-| `WHC_GIT=0`           | No git fallback for shell edits       |
+| `WHC_GIT=0`           | Don't use git: no fallback for shell edits, no *Last commit*, folders are compared without it |
 | `CLAUDE_CONFIG_DIR`   | Read logs from there instead of `~/.claude` |
 | `WHC_UPDATE_CHECK=0`  | Don't check GitHub for new versions   |
 
@@ -308,6 +315,7 @@ server/                 the backend, Node built-ins only – one module per job
   git.js, repos.js      asking git, branches
   diff.js, text.js      line diffs, text helpers
   http.js, bus.js       the server, endpoints, live connection
+  prefs.js              settings and open tabs, kept for every window
   update.js, status.js  update check, status check
   window.js, main.js    opening a window, start-up
 public/                 the UI (plain HTML, CSS, JS – no framework, no build step)
@@ -316,6 +324,7 @@ public/                 the UI (plain HTML, CSS, JS – no framework, no build s
   demo.js               the made-up demo session (key d)
   highlight.js          a tiny home-made syntax highlighter
   logo.js               the pixel logo, letter by letter
+  base/                 the first, simpler view, kept as it was (/base/)
 app/macos/              Swift + WKWebView wrapper
 app/windows/            C# + WebView2 wrapper (.NET Framework 4.8, built into Windows)
 tools/screenshots.js    regenerates these screenshots from a fake demo project
@@ -335,8 +344,9 @@ anyone. What you don't get for them: automatic tabs per session and session titl
 those come from Claude Code's logs.
 
 **Will it show markdown files and other non-code files too?**
-Yes – anything that gets written shows up. In watched folders, `.gitignore` and a short list of
-usual suspects keep the worst noise out.
+Yes – anything that gets written shows up; images and other binary files as "changed", without
+content. In watched folders, `.gitignore` and a short list of usual suspects keep the worst noise
+out.
 
 **Why "'Em"?**
 It used to be *Watch Him Code*. Then it learned to watch every agent at once – and several at a

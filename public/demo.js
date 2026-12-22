@@ -214,7 +214,7 @@ describe('theme', () => {
   let previous = null // session selected before the demo
   let running = false
 
-  const info = () => ({ id: ID, project: 'pixel-todo', title: 'Demo', cwd: ROOT, repo: ROOT, active: Date.now() })
+  const info = () => ({ id: ID, project: 'pixel-todo', title: 'Demo', cwd: ROOT, repo: ROOT, active: Date.now(), started: Date.now() })
 
   /** Called by the app after a server reset: keep the demo tab and its repo. */
   function keep(map, repoMap) {
@@ -261,7 +261,9 @@ describe('theme', () => {
     previous = sessionId
     sessions.set(ID, newSession(info()))
     repos.set(ROOT, { root: ROOT, name: 'pixel-todo', branch: BRANCH })
+    clearQueue()
     sessionId = ID
+    tabByHand = true // stays on the demo, whatever real sessions do meanwhile
     follow = true
     selected = null
     els.list.innerHTML = ''
@@ -298,7 +300,9 @@ describe('theme', () => {
     sessions.delete(ID)
     repos.delete(ROOT)
     if (sessionId === ID) {
+      clearQueue()
       sessionId = sessions.has(previous) ? previous : pickDefaultSession()
+      tabByHand = false
       follow = true
       selected = cur()?.last?.filePath ?? null
       els.list.innerHTML = ''

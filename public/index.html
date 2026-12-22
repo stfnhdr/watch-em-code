@@ -15,11 +15,11 @@
     <header class="titlebar">
       <div class="app" id="logo" title="Watch 'Em Code"></div>
       <nav class="sessions" id="sessions"></nav>
-      <button class="session-add" id="session-add" title="Open a session">+</button>
+      <button class="session-add" id="session-add" title="Watch a folder or open a Claude Code session">+</button>
       <div class="session-menu" id="session-menu" hidden></div>
       <div class="tools">
         <button class="update-pill" id="update-pill" hidden title="A new version is available"></button>
-        <button class="reset" id="fresh-btn" title="Reset: hide this session's changes so far and show only what changes from now on (c). Nothing is deleted.">
+        <button class="reset" id="fresh-btn" title="Reset: hide this tab's changes so far and show only what changes from now on (c). Nothing is deleted.">
           <span class="icon">↺</span><span>Reset</span>
         </button>
         <button class="live" id="live" title="Follow the latest change (Esc)">
@@ -57,18 +57,12 @@
                 <button data-key="diff" data-value="split">Side by side</button>
               </div>
             </div>
-            <div class="setting">
-              <span title="Session: what changed in each file overall (like git diff) · Latest: only the newest edit">Marks</span>
+            <div class="setting stack">
+              <span title="What the marks and the +/− show. Previous edit: only the newest edit · Session start: everything a file changed since the session began (for a folder: since you started watching) · Last commit: like git diff">Compare with</span>
               <div class="seg">
-                <button data-key="marks" data-value="session">Whole session</button>
-                <button data-key="marks" data-value="latest">Latest edit</button>
-              </div>
-            </div>
-            <div class="setting">
-              <span title="What the marks and +/- compare against">Compare with</span>
-              <div class="seg">
-                <button data-key="compare" data-value="session">Session start</button>
-                <button data-key="compare" data-value="commit">Last commit</button>
+                <button data-key="scope" data-value="edit">Previous edit</button>
+                <button data-key="scope" data-value="session">Session start</button>
+                <button data-key="scope" data-value="commit">Last commit</button>
               </div>
             </div>
             <div class="setting">
@@ -132,6 +126,7 @@
 
     <div class="toast" id="toast"></div>
 
+    <script src="prefs.js"></script>
     <script src="logo.js"></script>
     <script src="highlight.js"></script>
     <script src="buddy.js"></script>

@@ -36,19 +36,68 @@ const els = {
 const esc = Highlight.esc
 
 // ---------------------------------------------------------------------------
-// Settings (stored in the browser)
+// What the app remembers: settings, open and closed tabs, resets, the tree's
+// width. Kept by the server (it hands them over in prefs.js, loaded before
+// this file), so the Mac/Windows app, a browser window and a server on another
+// port all share them. The browser's own storage belongs to one address only:
+// it is the fallback, and where things come from the first time.
 
-const DEFAULTS = { view: 'editor', theme: 'system', buddy: true, diff: 'inline', avatar: 'junior', dwell: 3, autoClose: false, marks: 'session', compare: 'session' }
+const KEPT = ['whc.settings', 'whc.clearedAt', 'whc.closedTabs', 'whc.pinnedTabs', 'whc.autoPinned', 'whc.navWidth']
+const kept = window.WHC_PREFS && typeof window.WHC_PREFS === 'object' ? window.WHC_PREFS : null
+let keptOut = null // changes on their way to the server
+const memory = {
+  get(key) {
+    if (kept && typeof kept[key] === 'string') return kept[key]
+    try {
+      return localStorage.getItem(key)
+    } catch {
+      return null
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(key, value)
+    } catch {}
+    if (!kept || kept[key] === value) return
+    kept[key] = value
+    if (!keptOut) {
+      keptOut = {}
+      setTimeout(() => {
+        const out = keptOut
+        keptOut = null
+        post('/prefs', out)
+      }, 400)
+    }
+    keptOut[key] = value
+  },
+}
+// First start with a server that keeps them: hand over what this browser has.
+if (kept)
+  for (const key of KEPT) {
+    let own = null
+    try {
+      own = localStorage.getItem(key)
+    } catch {}
+    if (typeof own === 'string' && typeof kept[key] !== 'string') memory.set(key, own)
+  }
+
+// ---------------------------------------------------------------------------
+// Settings
+
+const DEFAULTS = { view: 'editor', theme: 'system', buddy: true, diff: 'inline', avatar: 'junior', dwell: 3, autoClose: false, scope: 'session' }
 const settings = { ...DEFAULTS }
 try {
-  Object.assign(settings, JSON.parse(localStorage.getItem('whc.settings') || '{}'))
+  const saved = JSON.parse(memory.get('whc.settings') || '{}')
+  Object.assign(settings, saved)
+  // "Compare with" used to be two settings ("Marks" and "Compare with")
+  if (!('scope' in saved)) settings.scope = saved.marks === 'latest' ? 'edit' : saved.compare === 'commit' ? 'commit' : 'session'
+  delete settings.marks
+  delete settings.compare
   if (localStorage.getItem('whc.buddy') === 'off') settings.buddy = false
 } catch {}
 
 function saveSettings() {
-  try {
-    localStorage.setItem('whc.settings', JSON.stringify(settings))
-  } catch {}
+  memory.set('whc.settings', JSON.stringify(settings))
 }
 
 const darkQuery = matchMedia('(prefers-color-scheme: dark)')
@@ -87,7 +136,7 @@ function applySettings(changed) {
   if (changed === 'dwell' && !settings.dwell) playNext() // flush what's waiting
   if (changed === 'autoClose') applyAutoClose()
   if (!changed || changed === 'view') els.list.innerHTML = ''
-  if (!changed || changed === 'view' || changed === 'diff' || changed === 'marks' || changed === 'compare') renderAll()
+  if (!changed || changed === 'view' || changed === 'diff' || changed === 'scope') renderAll()
 }
 
 els.settings.addEventListener('click', e => {
@@ -141,7 +190,7 @@ els.statusBtn.addEventListener('click', e => {
 
 const STATUS_TEXT = {
   ok: "Everything Watch 'Em Code needs is in place.",
-  idle: 'All set – waiting for an active session.',
+  idle: 'All set – waiting for code.',
   warn: 'It works, but something limits what you see.',
   fail: 'Something is missing – nothing can be shown yet.',
 }
@@ -334,7 +383,7 @@ let connected = false
 let repos = new Map()
 
 function newSession(info) {
-  return { info, files: new Map(), last: null, all: [], latest: new Map(), bases: new Map(), nows: new Map(), heads: new Map() }
+  return { info, files: new Map(), last: null, all: [], lastTs: 0, latest: new Map(), bases: new Map(), nows: new Map(), heads: new Map() }
 }
 
 // Memory: the app may run for days in the background. Keep the full file
@@ -345,6 +394,7 @@ function remember(s, c) {
   const prev = s.latest.get(c.filePath)
   if (prev && prev !== c) prev.after = null
   s.latest.set(c.filePath, c)
+  s.lastTs = Math.max(s.lastTs, c.ts)
   s.all.push(c)
   if (s.all.length > ALL_MAX) s.all.splice(0, s.all.length - ALL_MAX)
 }
@@ -355,12 +405,10 @@ function remember(s, c) {
 
 const clearedAt = new Map() // session id -> time of the fresh start
 try {
-  for (const [id, t] of JSON.parse(localStorage.getItem('whc.clearedAt') || '[]')) clearedAt.set(id, t)
+  for (const [id, t] of JSON.parse(memory.get('whc.clearedAt') || '[]')) clearedAt.set(id, t)
 } catch {}
 function saveCleared() {
-  try {
-    localStorage.setItem('whc.clearedAt', JSON.stringify([...clearedAt].slice(-100)))
-  } catch {}
+  memory.set('whc.clearedAt', JSON.stringify([...clearedAt].slice(-100)))
 }
 const shownChange = (sid, c) => !clearedAt.has(sid) || c.ts > clearedAt.get(sid)
 const clockTime = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -420,6 +468,10 @@ function addChange(s, c) {
   f.rel = c.rel
   if (c.repo !== undefined) f.repo = c.repo
   f.content = c.after // null if unknown: then only the changed parts are shown
+  f.binary = !!c.binary // nothing to show as text (binary, or too large)
+  f.gone = typeof c.source === 'string' && c.source.endsWith('-deleted')
+  f.renamedTo = (f.gone && c.renamedTo) || ''
+  if (c.renamedFrom) f.renamedFrom = c.renamedFrom
   if (!s.last || c.ts >= s.last.ts) s.last = c
   return f
 }
@@ -430,8 +482,23 @@ const curFile = () => {
   return s && selected ? s.files.get(selected) : null
 }
 
+/** A tab's name: its title – or, without one, what the user first asked (as in the "+" menu). */
 function label(info) {
-  return info.title || info.project || info.id.slice(0, 8)
+  return info.title || info.prompt || info.project || info.id.slice(0, 8)
+}
+
+/** Tabs in an order that holds still: projects side by side, each in the order its sessions began. */
+function tabOrder(list) {
+  const group = s => s.info.cwd || s.info.id
+  const began = new Map() // project folder -> start of its oldest tab
+  for (const s of list) began.set(group(s), Math.min(began.get(group(s)) ?? Infinity, s.info.started || 0))
+  return list.sort(
+    (a, b) =>
+      began.get(group(a)) - began.get(group(b)) ||
+      group(a).localeCompare(group(b)) ||
+      (a.info.started || 0) - (b.info.started || 0) ||
+      a.info.id.localeCompare(b.info.id),
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -441,24 +508,28 @@ function label(info) {
 const closedTabs = new Map()
 /** sessions opened by hand via "+" (the server watches them even when old) */
 let pinnedTabs = []
+let closing = null // { id, timer }: a folder tab whose × was clicked once (see closeTab)
 try {
-  for (const [id, t] of JSON.parse(localStorage.getItem('whc.closedTabs') || '[]')) closedTabs.set(id, t)
-  pinnedTabs = JSON.parse(localStorage.getItem('whc.pinnedTabs') || '[]')
+  for (const [id, t] of JSON.parse(memory.get('whc.closedTabs') || '[]')) closedTabs.set(id, t)
+  pinnedTabs = JSON.parse(memory.get('whc.pinnedTabs') || '[]')
 } catch {}
 function saveTabs() {
-  try {
-    localStorage.setItem('whc.closedTabs', JSON.stringify([...closedTabs].slice(-200)))
-    localStorage.setItem('whc.pinnedTabs', JSON.stringify(pinnedTabs))
-  } catch {}
+  memory.set('whc.closedTabs', JSON.stringify([...closedTabs].slice(-200)))
+  memory.set('whc.pinnedTabs', JSON.stringify(pinnedTabs))
 }
 
-/** Is the tab shown? A closed session comes back as soon as it continues. */
+/** Is the tab shown? */
 function tabOpen(s) {
-  const closedAt = closedTabs.get(s.info.id)
+  const id = s.info.id
+  const changed = Math.max(s.info.lastChange || 0, s.lastTs || 0) // when it last changed a file
+  // A Claude session gets its tab when it changes a file – not for just
+  // talking. (Opened by hand via "+", folders, the demo: always.)
+  if (!changed && s.info.kind !== 'folder' && id !== Demo.ID && !pinnedTabs.includes(id)) return false
+  const closedAt = closedTabs.get(id)
   if (closedAt === undefined) return true
-  const activity = Math.max(s.info.active || 0, s.last ? s.last.ts : 0)
-  if (activity > closedAt + 2000) {
-    closedTabs.delete(s.info.id)
+  // Closed: back with its next change – not with every line the session writes.
+  if (changed > closedAt + 2000) {
+    closedTabs.delete(id)
     saveTabs()
     return true
   }
@@ -473,10 +544,28 @@ function closeTab(id) {
   }
   // A watched folder: closing its tab stops watching it (add it again via "+").
   if (sessions.get(id)?.info.kind === 'folder') {
+    // What it shows is gone with it – so if it shows something, ask first:
+    // the × turns into "Stop?" for a moment, a second click means it.
+    if (sessions.get(id).all.length && closing?.id !== id) {
+      clearTimeout(closing?.timer)
+      closing = {
+        id,
+        timer: setTimeout(() => {
+          closing = null
+          renderSessions()
+        }, 4000),
+      }
+      renderSessions()
+      return
+    }
+    clearTimeout(closing?.timer)
+    closing = null
     post('/folders/remove', { id })
     sessions.delete(id)
     if (sessionId === id) {
+      clearQueue()
       sessionId = pickDefaultSession()
+      tabByHand = false
       follow = true
       selected = cur()?.last?.filePath ?? null
       els.list.innerHTML = ''
@@ -489,11 +578,13 @@ function closeTab(id) {
     pinnedTabs = pinnedTabs.filter(x => x !== id)
     autoPinned = autoPinned.filter(x => x !== id)
     saveAutoPinned()
-    fetch(`/close?id=${encodeURIComponent(id)}`).catch(() => {})
+    pin([id], false)
   }
   saveTabs()
   if (sessionId === id) {
+    clearQueue()
     sessionId = pickDefaultSession()
+    tabByHand = false
     follow = true
     selected = cur()?.last?.filePath ?? null
     els.list.innerHTML = ''
@@ -502,6 +593,9 @@ function closeTab(id) {
 }
 
 let pendingSelect = null // opened via "+", waiting for the server to send it
+// Did the user choose the selected tab (click, "+")? Then it stays, even while
+// it is still empty. A tab picked by the app gives way to wherever code appears.
+let tabByHand = false
 
 /** POST to one of our own endpoints (the header proves it's our page). */
 async function post(url, body = {}) {
@@ -545,15 +639,30 @@ async function pickFolder() {
 }
 window.whcFolderPicked = path => watchFolder(path)
 
+/**
+ * Ask the server to watch session tabs even when they are old (or to stop).
+ * Tabs whose log no longer exists are forgotten.
+ */
+async function pin(ids, open = true) {
+  if (!ids.length) return
+  const r = await post(open ? '/open' : '/close', { ids })
+  if (!open || !r.ok || !Array.isArray(r.missing) || !r.missing.length) return
+  pinnedTabs = pinnedTabs.filter(x => !r.missing.includes(x))
+  autoPinned = autoPinned.filter(x => !r.missing.includes(x))
+  saveTabs()
+  saveAutoPinned()
+}
+
 /** Nothing (open) selected but a tab is there again? Select it. */
 function ensureSelection() {
   if (cur() && tabOpen(cur())) return
   const id = pickDefaultSession()
-  if (id && id !== sessionId) selectTab(id)
+  if (id && id !== sessionId) selectTab(id, false)
 }
-function selectTab(id) {
+function selectTab(id, byHand = true) {
   clearQueue()
   sessionId = id
+  tabByHand = byHand
   follow = true
   selected = cur()?.last?.filePath ?? null
   els.list.innerHTML = ''
@@ -570,53 +679,43 @@ async function openTab(id) {
   if (!pinnedTabs.includes(id)) pinnedTabs.push(id)
   saveTabs()
   pendingSelect = id
-  try {
-    await fetch(`/open?id=${encodeURIComponent(id)}`)
-  } catch {}
+  await pin([id])
 }
 
 // "Close idle tabs: Never" – the server would drop a session after an hour
 // without activity, so every tab that shows up gets pinned there as well.
 let autoPinned = []
 try {
-  autoPinned = JSON.parse(localStorage.getItem('whc.autoPinned') || '[]')
+  autoPinned = JSON.parse(memory.get('whc.autoPinned') || '[]')
 } catch {}
 function saveAutoPinned() {
-  try {
-    localStorage.setItem('whc.autoPinned', JSON.stringify(autoPinned))
-  } catch {}
+  memory.set('whc.autoPinned', JSON.stringify(autoPinned))
 }
 function keepTabsOpen() {
   if (settings.autoClose) return
+  const fresh = []
   for (const s of openSessions()) {
     const id = s.info.id
-    if (id === Demo.ID || pinnedTabs.includes(id) || autoPinned.includes(id)) continue
+    // the demo and watched folders are not session logs: nothing to pin
+    if (id === Demo.ID || s.info.kind === 'folder' || pinnedTabs.includes(id) || autoPinned.includes(id)) continue
     autoPinned.push(id)
-    fetch(`/open?id=${encodeURIComponent(id)}`).catch(() => {})
+    fresh.push(id)
   }
+  if (!fresh.length) return
   saveAutoPinned()
+  pin(fresh)
 }
 /** Setting switched: pin all open tabs, or let the server drop idle ones again. */
 function applyAutoClose() {
   if (!settings.autoClose) return keepTabsOpen()
-  for (const id of autoPinned) if (!pinnedTabs.includes(id)) fetch(`/close?id=${encodeURIComponent(id)}`).catch(() => {})
+  pin(autoPinned.filter(id => !pinnedTabs.includes(id)), false)
   autoPinned = []
   saveAutoPinned()
 }
 
-/** After (re)connecting: ask the server to watch the tabs opened by hand again. */
+/** After (re)connecting: ask the server to watch the tabs opened by hand again – all in one go. */
 function restorePinned() {
-  for (const id of settings.autoClose ? pinnedTabs : [...new Set([...pinnedTabs, ...autoPinned])])
-    fetch(`/open?id=${encodeURIComponent(id)}`)
-      .then(r => {
-        if (r.status === 404) {
-          pinnedTabs = pinnedTabs.filter(x => x !== id)
-          autoPinned = autoPinned.filter(x => x !== id)
-          saveTabs()
-          saveAutoPinned()
-        }
-      })
-      .catch(() => {})
+  pin(settings.autoClose ? pinnedTabs : [...new Set([...pinnedTabs, ...autoPinned])])
 }
 
 function pickDefaultSession() {
@@ -649,7 +748,13 @@ function ago(ts) {
 }
 
 const kindWord = (f, c) =>
-  c.source === 'git-deleted' || c.source === 'watch-deleted' ? 'deleted' : c.kind === 'create' && f.changes[0] === c ? 'created' : 'modified'
+  c.renamedFrom || c.renamedTo
+    ? 'renamed'
+    : c.source === 'git-deleted' || c.source === 'watch-deleted'
+      ? 'deleted'
+      : c.kind === 'create' && f.changes[0] === c
+        ? 'created'
+        : 'modified'
 // Changes found through git (shell commands, scripts, MCP tools) instead of the log.
 const viaGit = c => !!c && typeof c.source === 'string' && c.source.startsWith('git')
 const GIT_TIP = 'Changed outside the Edit/Write tools (shell, script or MCP tool) – picked up through git'
@@ -672,15 +777,75 @@ function fileIcon(name) {
 const folderIcon = `<svg class="icon" width="15" height="12" viewBox="0 0 15 12">
   <path d="M1.5.5h4l1.5 1.5h6.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-12a1 1 0 0 1-1-1V1.5a1 1 0 0 1 1-1z" fill="#7a9cc6" fill-opacity=".35" stroke="#7a9cc6" stroke-opacity=".7"/></svg>`
 
+/**
+ * Replace a list's rows with `htmls` (one element each), changing as little as
+ * possible. The lists are redrawn all the time while agents work. A row that
+ * shows the same thing (same data-id / data-path) stays the same element and
+ * only gets what differs – so it keeps its hover and tooltip, and a click that
+ * is under way (pressed, not released yet) still arrives.
+ */
+const rowTemplate = document.createElement('template')
+const rowKey = el => el.dataset.id || el.dataset.path || ''
+
+/** Make `el` look like `like`, touching only what differs. */
+function morph(el, like) {
+  for (const a of [...el.attributes]) if (!like.hasAttribute(a.name)) el.removeAttribute(a.name)
+  for (const a of like.attributes) if (el.getAttribute(a.name) !== a.value) el.setAttribute(a.name, a.value)
+  const have = [...el.childNodes]
+  const want = [...like.childNodes]
+  if (have.length !== want.length || have.some((n, i) => n.nodeName !== want[i].nodeName)) return el.replaceChildren(...want)
+  have.forEach((n, i) => {
+    if (n.nodeType === 1) morph(n, want[i])
+    else if (n.nodeValue !== want[i].nodeValue) n.nodeValue = want[i].nodeValue
+  })
+}
+
+function patchRows(parent, htmls) {
+  const same = new Map() // html -> rows showing exactly that
+  const keyed = new Map() // key -> row
+  for (const el of parent.children) {
+    if (same.has(el.rowHtml)) same.get(el.rowHtml).push(el)
+    else same.set(el.rowHtml, [el])
+    if (el.rowHtml && rowKey(el)) keyed.set(rowKey(el), el)
+  }
+  const used = new Set()
+  let at = parent.firstElementChild
+  for (const html of htmls) {
+    let el = (same.get(html) || []).find(x => !used.has(x))
+    if (!el) {
+      rowTemplate.innerHTML = html
+      const fresh = rowTemplate.content.firstElementChild
+      const old = keyed.get(rowKey(fresh))
+      if (old && !used.has(old) && old.nodeName === fresh.nodeName) morph((el = old), fresh)
+      else el = fresh
+      el.rowHtml = html
+    }
+    used.add(el)
+    if (el === at) at = at.nextElementSibling
+    else parent.insertBefore(el, at)
+    while (at && used.has(at)) at = at.nextElementSibling
+  }
+  for (const el of [...parent.children]) if (!used.has(el)) el.remove()
+}
+
+/** Play a row's CSS animation again (its class may have been there already). */
+function replay(el, cls) {
+  if (!el) return
+  el.classList.remove(cls)
+  void el.offsetWidth
+  el.classList.add(cls)
+}
+
 // ---------------------------------------------------------------------------
 // Title bar: session tabs and live
 
+let tabInView = null // the selected tab was scrolled into view
 function renderSessions(pingId) {
   const now = Date.now()
-  const list = openSessions().sort((a, b) => a.info.id.localeCompare(b.info.id))
-  els.sessions.innerHTML =
-    list
-    .map(s => {
+  const list = tabOrder(openSessions())
+  patchRows(
+    els.sessions,
+    list.map(s => {
       const lastTs = s.last ? s.last.ts : 0
       const cls = [
         'session',
@@ -697,17 +862,28 @@ function renderSessions(pingId) {
       ]
         .filter(Boolean)
         .join('\n')
-      const proj = !isFolder && s.info.title && s.info.project ? `<span class="proj">${esc(s.info.project)}</span>` : ''
-      const closeTip = isFolder ? 'Stop watching this folder' : 'Close tab – it comes back when the session continues'
+      const proj = !isFolder && (s.info.title || s.info.prompt) && s.info.project ? `<span class="proj">${esc(s.info.project)}</span>` : ''
+      const ask = closing?.id === s.info.id
+      const closeTip = ask
+        ? 'Click again to stop watching – what this tab shows is forgotten'
+        : isFolder
+          ? 'Stop watching this folder'
+          : 'Close tab – it comes back when the session changes a file again'
       return (
         `<button class="${cls}${isFolder ? ' folder' : ''}" data-id="${esc(s.info.id)}" title="${esc(title)}"><span class="dot"></span>` +
         (isFolder ? folderIcon : '') +
         `<span class="label">${esc(label(s.info))}</span>${proj}` +
-        `<span class="close" data-close="${esc(s.info.id)}" title="${closeTip}">×</span></button>`
+        `<span class="close${ask ? ' ask' : ''}" data-close="${esc(s.info.id)}" title="${closeTip}">${ask ? 'Stop?' : '×'}</span></button>`
       )
-    })
-    .join('')
-  els.sessions.querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }),
+  )
+  // Bring the selected tab into view when the selection changes – not on every
+  // redraw, or the tab bar couldn't be scrolled while many tabs are open.
+  if (tabInView !== sessionId) {
+    tabInView = sessionId
+    els.sessions.querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+  if (pingId) replay(els.sessions.querySelector('.ping'), 'ping')
   keepTabsOpen()
 }
 document.getElementById('session-add').addEventListener('click', e => {
@@ -794,7 +970,7 @@ function renderLive() {
   els.freshBtn.classList.toggle('on', active)
   els.freshBtn.title = active
     ? `Reset at ${clockTime(clearedAt.get(sid))} – click to reset again (c). The “since” pill above the file shows everything again.`
-    : "Reset: hide this session's changes so far and show only what changes from now on (c). Nothing is deleted."
+    : "Reset: hide this tab's changes so far and show only what changes from now on (c). Nothing is deleted."
   els.live.classList.toggle('on', follow && connected)
   els.live.classList.toggle('offline', !connected)
   els.liveLabel.textContent = !connected ? 'Disconnected' : follow ? 'Live' : 'Follow live'
@@ -809,7 +985,7 @@ function renderList(flashPath) {
     els.list.innerHTML =
       s && clearedAt.has(s.info.id)
         ? `<div class="empty-list">No new changes since ${clockTime(clearedAt.get(s.info.id))}.<br><button class="link" data-act="show-earlier">Show earlier changes</button></div>`
-        : `<div class="empty-list">No changes in this session yet.</div>`
+        : `<div class="empty-list">${!s ? 'Nothing changed yet.' : `No changes in this ${s.info.kind === 'folder' ? 'folder' : 'session'} yet.`}</div>`
     return
   }
   els.list.querySelector('.empty-list')?.remove()
@@ -848,20 +1024,28 @@ function renderTree(s, flashPath) {
       walk(child, depth + 1)
     }
     for (const f of [...node.files].sort((a, b) => a.rel.localeCompare(b.rel))) {
-      const st = f.kind === 'create' ? 'A' : 'M'
+      // Added, Modified, Deleted, Renamed
+      const st = f.gone ? 'D' : f.renamedFrom ? 'R' : f.kind === 'create' ? 'A' : 'M'
       const name = split(f.rel).name
       const n = net(f)
-      const cls = ['node', 'file', st, f.filePath === selected ? 'selected' : '', f.filePath === flashPath ? 'flash' : ''].join(' ')
+      const even = evenWith(f)
+      const note = f.renamedTo ? `Renamed to ${f.renamedTo}` : f.gone ? 'Deleted' : f.renamedFrom ? `Renamed from ${f.renamedFrom}` : even
+      const cls = ['node', 'file', st, f.filePath === selected ? 'selected' : '', f.filePath === flashPath ? 'flash' : '', even ? 'even' : ''].join(' ')
       rows.push(
-        `<button class="${cls}" data-path="${esc(f.filePath)}" style="padding-left:${8 + depth * 14 + 16}px" title="${esc(f.rel)}">` +
+        `<button class="${cls}" data-path="${esc(f.filePath)}" style="padding-left:${8 + depth * 14 + 16}px" title="${esc(note ? `${f.rel}\n${note}` : f.rel)}">` +
           `${fileIcon(name)}<span class="name">${esc(name)}</span>` +
-          `<span class="counts"><span class="plus">+${n.added}</span> <span class="minus">−${n.removed}</span></span>` +
+          (f.binary
+            ? `<span class="counts">binary</span>`
+            : even
+              ? `<span class="counts">✓</span>`
+              : `<span class="counts"><span class="plus">+${n.added}</span> <span class="minus">−${n.removed}</span></span>`) +
           `<span class="status ${st}">${st}</span></button>`,
       )
     }
   }
   walk(buildTree(s.files.values()), 0)
-  els.list.innerHTML = rows.join('')
+  patchRows(els.list, rows)
+  if (flashPath) replay(els.list.querySelector('.flash'), 'flash')
 }
 
 function cardHtml(f, width) {
@@ -869,7 +1053,7 @@ function cardHtml(f, width) {
   return `
     <div class="row1">
       <span class="name">${esc(name)}</span>
-      <span class="badge">${f.kind === 'create' ? 'new' : 'modified'}</span>
+      <span class="badge">${cardBadge(f)}</span>
     </div>
     <div class="dir"><span dir="ltr">${dir ? esc(dir + '/') : '&nbsp;'}</span></div>
     <div class="stats">
@@ -880,6 +1064,8 @@ function cardHtml(f, width) {
       <span class="when" data-ts="${f.last}">${ago(f.last)}</span>
     </div>`
 }
+
+const cardBadge = f => (f.gone ? 'deleted' : f.renamedFrom ? 'renamed' : f.kind === 'create' ? 'new' : 'modified')
 
 /** Cards are kept as elements so bars can grow and cards can light up. */
 function renderCards(s, flashPath) {
@@ -904,6 +1090,8 @@ function renderCards(s, flashPath) {
     existing.delete(f.filePath)
     el.classList.toggle('create', f.kind === 'create')
     el.classList.toggle('active', f.filePath === selected)
+    el.classList.toggle('even', !!evenWith(f))
+    el.title = evenWith(f) ? `${f.rel}\n${evenWith(f)}` : f.rel
     if (els.list.children[i] !== el) els.list.insertBefore(el, els.list.children[i] || null)
     requestAnimationFrame(() => {
       const fill = el.querySelector('.fill')
@@ -915,6 +1103,7 @@ function renderCards(s, flashPath) {
       const when = el.querySelector('.when')
       when.dataset.ts = f.last
       when.textContent = ago(f.last)
+      el.querySelector('.badge').textContent = cardBadge(f)
     })
     if (f.filePath === flashPath) {
       el.classList.remove('flash')
@@ -964,9 +1153,11 @@ function branchHtml(s, f) {
   return `<span class="branch" title="${esc(r.root)}">${sub}${BRANCH_ICON}<span>${esc(r.branch)}</span></span>`
 }
 
-function hintHtml(c) {
-  const { note } = diffMode(c)
+function hintHtml(f, c) {
+  // The editor shows all edits as one (if it can), the cards each edit on its own.
+  const { note } = diffMode((settings.view === 'editor' && combined(f)) || c)
   return (
+    (c.renamedFrom ? `<span class="hint">renamed from ${esc(c.renamedFrom)}</span>` : '') +
     (viaGit(c) ? `<span class="hint" title="${GIT_TIP}">via shell</span>` : '') +
     (note ? `<span class="hint">${esc(note)}</span>` : '')
   )
@@ -987,7 +1178,7 @@ function renderJumpbar() {
       clearedAt.has(s.info.id)
         ? `<span class="hint fresh" data-act="show-earlier" title="Earlier changes are hidden – click to show them">since ${clockTime(clearedAt.get(s.info.id))} ✕</span>`
         : ''
-    }${hintHtml(last)}${branchHtml(s, f)}<span class="meta">${
+    }${hintHtml(f, last)}${branchHtml(s, f)}<span class="meta">${
       f.changes.length === 1 ? (f.kind === 'create' ? 'created' : '1 change') : `${f.changes.length} changes`
     } · ` +
     `<span class="when" data-ts="${last.ts}">${ago(last.ts)}</span> · ` +
@@ -1000,7 +1191,15 @@ function netHtml(f, last) {
   const combinedView = combined(f)
   const n = combinedView ? net(f) : last
   const title = combinedView
-    ? `Net change ${clearedAt.has(cur()?.info.id) ? 'since the reset' : settings.compare === 'commit' ? 'since the last commit' : 'in this session'} · newest edit: +${last.added} −${last.removed}`
+    ? `Net change ${
+        clearedAt.has(cur()?.info.id)
+          ? 'since the reset'
+          : settings.scope === 'commit' && cur()?.heads.has(f.filePath)
+            ? 'since the last commit'
+            : cur()?.info.kind === 'folder'
+              ? 'since watching started'
+              : 'in this session'
+      } · newest edit: +${last.added} −${last.removed}`
     : 'Newest edit'
   return `<span title="${esc(title)}"><span class="plus">+${n.added}</span> <span class="minus">−${n.removed}</span></span>`
 }
@@ -1108,15 +1307,16 @@ function diffLines(before, after, ctx = 3) {
 
 /**
  * What actually changed in a file during this session (or since its fresh
- * start), like `git diff`: all edits combined into one. Null when marks are set
- * to "latest edit", there is only one edit, or the whole content is unknown.
+ * start), like `git diff`: all edits combined into one. Null when only the
+ * newest edit is wanted ("Compare with: Previous edit"), there is only one
+ * edit, or the whole content is unknown.
  */
 function combined(f) {
-  if (settings.marks === 'latest' || f.content === null) return null
+  if (settings.scope === 'edit' || f.content === null) return null
   const s = cur()
   const fresh = !!s && clearedAt.has(s.info.id)
   // Base: the fresh start, or the last commit, or the start of the session
-  const base = fresh || !s ? undefined : settings.compare === 'commit' && s.heads.has(f.filePath) ? s.heads.get(f.filePath) : s.bases.get(f.filePath)
+  const base = fresh || !s ? undefined : settings.scope === 'commit' && s.heads.has(f.filePath) ? s.heads.get(f.filePath) : s.bases.get(f.filePath)
   if (f.cum && f.cum.n === f.changes.length && f.cum.content === f.content && f.cum.fresh === fresh && f.cum.base === base) return f.cum.change
 
   // Whole session: the content before the session first touched the file
@@ -1145,6 +1345,17 @@ function combined(f) {
   if (size > f.added + f.removed) change = null
   f.cum = { n: f.changes.length, content: f.content, fresh, base, change }
   return change
+}
+
+/**
+ * Nothing left to show for a file: it is exactly what it is compared with
+ * (committed meanwhile, or changed back). Returns the words for it, or ''.
+ */
+function evenWith(f) {
+  const c = combined(f)
+  if (!c || c.hunks.length) return ''
+  if (clearedAt.has(cur()?.info.id)) return 'Back to how it was at the reset'
+  return settings.scope === 'commit' && cur()?.heads.has(f.filePath) ? 'Same as the last commit' : 'Back to how it was when the session first touched it'
 }
 
 /** Net +/- of a file: combined when possible, else the sum of its edits. */
@@ -1256,7 +1467,21 @@ function splitTable(rows, lang, animate) {
 // ---------------------------------------------------------------------------
 // Content: whole file (editor) or diff blocks (cards)
 
-function renderMain(animate, changeId) {
+/**
+ * The main view. Redrawn for many reasons (another file changed, a tab came
+ * or went, a setting, a commit) – as long as it shows the same file and there
+ * is no new change to point at, it stays where the reader scrolled to.
+ */
+let viewShows = ''
+function renderMain(animate, changeId, jump = false) {
+  const shows = `${sessionId}\n${selected}`
+  const keep = !animate && !jump && shows === viewShows ? els.view.scrollTop : null
+  viewShows = shows
+  drawMain(animate, changeId)
+  if (keep !== null) els.view.scrollTop = keep
+}
+
+function drawMain(animate, changeId) {
   const f = curFile()
   if (!f) {
     const s = cur()
@@ -1266,6 +1491,10 @@ function renderMain(animate, changeId) {
         : s && s.info.kind === 'folder'
           ? `<div class="waiting"><b>Watching ${esc(s.info.title)} …</b><span>As soon as a file in this folder changes – by any agent, tool or person – it shows up here.</span></div>`
           : `<div class="waiting"><b>Waiting for code …</b><span>As soon as Claude creates or changes a file, it shows up here.</span><span>Nothing running? Press <kbd>d</kbd> for a demo, or <b>+</b> to watch any folder.</span></div>`
+    return
+  }
+  if (f.binary) {
+    els.view.innerHTML = `<div class="waiting"><b>${esc(split(f.rel).name)}</b><span>${f.gone ? 'This file was deleted.' : 'This file changed.'}</span><span>It is binary or larger than 2 MB, so there is no text to show.</span></div>`
     return
   }
   if (settings.view === 'cards') return renderDiff(f, animate ? changeId : null)
@@ -1281,7 +1510,7 @@ function renderEditorSplit(f, c, animate) {
   if (f.content === null) {
     // Whole content unknown: show only the changed parts side by side
     els.view.innerHTML =
-      `<div class="notice">Only the changed parts – the log doesn't contain the whole file here.</div>` +
+      `<div class="notice">Only the changed parts – the whole file isn't known here.</div>` +
       `<div class="split-wrap">${splitTable(hunkRows(c), lang, animate)}</div>`
     return
   }
@@ -1364,7 +1593,7 @@ function renderEditor(f, animate, showGhosts = true, cum = null) {
 
   if (f.content === null) {
     // No full content known: show only the changed parts.
-    out.push(`<div class="notice">Only the changed parts – the log doesn't contain the whole file here.</div>`)
+    out.push(`<div class="notice">Only the changed parts – the whole file isn't known here.</div>`)
     let count = 0
     c.hunks.forEach((h, hi) => {
       if (hi > 0) out.push(`<div class="hunkgap">⋯</div>`)
@@ -1534,7 +1763,7 @@ function renderAll(opts = {}) {
   renderSessions(opts.ping)
   renderList(opts.flash)
   renderJumpbar()
-  renderMain(opts.animate, opts.changeId)
+  renderMain(opts.animate, opts.changeId, opts.jump)
   renderLive()
 }
 
@@ -1560,6 +1789,8 @@ function showFile(path) {
   shownAt = Date.now()
   const f = curFile()
   renderAll({ flash: path, animate: true, changeId: f ? f.changes[f.changes.length - 1].id : null })
+  // Following: the file on screen is also in sight in the list (unless the mouse is busy there).
+  if (!els.list.matches(':hover')) els.list.querySelector('.node.selected, .card.active')?.scrollIntoView({ block: 'nearest' })
 }
 
 function playNext() {
@@ -1602,7 +1833,7 @@ function goLive() {
   clearQueue()
   selected = cur()?.last?.filePath ?? null
   shownAt = Date.now()
-  renderAll()
+  renderAll({ jump: true }) // back to the newest change, also within the same file
 }
 
 els.live.addEventListener('click', goLive)
@@ -1644,10 +1875,8 @@ function setNavWidth(px) {
   if (px === null) els.layout.style.removeProperty('--nav-w')
   else els.layout.style.setProperty('--nav-w', `${px}px`)
 }
-try {
-  const w = Number(localStorage.getItem('whc.navWidth'))
-  if (w >= NAV_MIN) setNavWidth(w)
-} catch {}
+const keptWidth = Number(memory.get('whc.navWidth'))
+if (keptWidth >= NAV_MIN) setNavWidth(keptWidth)
 els.resizer.addEventListener('pointerdown', e => {
   e.preventDefault()
   els.resizer.setPointerCapture(e.pointerId)
@@ -1661,9 +1890,7 @@ els.resizer.addEventListener('pointerdown', e => {
     document.body.classList.remove('resizing')
     els.resizer.removeEventListener('pointermove', move)
     els.resizer.removeEventListener('pointerup', up)
-    try {
-      localStorage.setItem('whc.navWidth', parseInt(els.layout.style.getPropertyValue('--nav-w')) || '')
-    } catch {}
+    memory.set('whc.navWidth', String(parseInt(els.layout.style.getPropertyValue('--nav-w')) || ''))
     window.dispatchEvent(new Event('resize')) // side by side depends on the width
   }
   els.resizer.addEventListener('pointermove', move)
@@ -1671,9 +1898,7 @@ els.resizer.addEventListener('pointerdown', e => {
 })
 els.resizer.addEventListener('dblclick', () => {
   setNavWidth(null)
-  try {
-    localStorage.removeItem('whc.navWidth')
-  } catch {}
+  memory.set('whc.navWidth', '')
   window.dispatchEvent(new Event('resize'))
 })
 
@@ -1743,21 +1968,36 @@ events.addEventListener('reset', e => {
   sessions = next
   repos = new Map((snap.repos || []).map(r => [r.root, r]))
   Demo.keep(sessions, repos) // the demo tab survives server resets
+  // Tabs once kept open for sessions that never changed a file: let them go.
+  const quiet = autoPinned.filter(id => sessions.has(id) && !sessions.get(id).lastTs && !pinnedTabs.includes(id))
+  if (quiet.length) {
+    autoPinned = autoPinned.filter(id => !quiet.includes(id))
+    saveAutoPinned()
+    pin(quiet, false)
+  }
+  const tabBefore = sessionId
   if (pendingSelect && sessions.has(pendingSelect)) {
     sessionId = pendingSelect
     pendingSelect = null
+    tabByHand = true
     follow = true
   } else if (!sessions.has(sessionId) || !tabOpen(cur())) {
     sessionId = pickDefaultSession()
+    tabByHand = false
     follow = true
   }
   const s = cur()
-  if (follow || !s || !s.files.has(selected)) {
+  if (sessionId !== tabBefore) {
+    clearQueue()
+    els.list.innerHTML = ''
+  }
+  // Same tab as before: what is on screen stays (the file being shown, the
+  // ones waiting their turn). Only a file that is gone gives way to the newest.
+  if (sessionId !== tabBefore || !s || !s.files.has(selected)) {
     follow = true
     selected = s?.last?.filePath ?? null
-  }
+  } else if (follow && !queue.length) selected = s.last?.filePath ?? null
   connected = true
-  els.list.innerHTML = ''
   renderAll()
   buddy.wake(s && s.last ? s.last.ts : 0)
   // Tell the Mac/Windows app the page is up and connected (its blank-window watchdog)
@@ -1772,7 +2012,7 @@ events.addEventListener('heads', e => {
   const s = sessions.get(sid)
   if (!s) return
   for (const [file, text] of Object.entries(heads)) s.heads.set(file, text)
-  if (settings.compare === 'commit' && sid === sessionId) {
+  if (settings.scope === 'commit' && sid === sessionId) {
     renderList()
     renderJumpbar()
     renderMain()
@@ -1814,19 +2054,25 @@ function receive(sid, c) {
   if (!shownChange(sid, c)) return // before this session's fresh start
   const f = addChange(s, c)
 
-  // Selected session has no changes of its own? Switch to the active one
-  // (not when it's empty because of a fresh start).
-  if (follow && (!cur() || (cur().files.size === 0 && !clearedAt.has(sessionId)))) {
+  // Selected session has no changes of its own? Switch to the active one –
+  // unless the user chose that tab (a folder just added, a session opened via
+  // "+"), or it's empty because of a fresh start.
+  if (follow && (!cur() || (!tabByHand && cur().files.size === 0 && !clearedAt.has(sessionId)))) {
+    clearQueue()
     sessionId = sid
+    selected = null
     els.list.innerHTML = ''
   }
   if (sid !== sessionId) {
     renderSessions(sid) // only the other session's dot blinks
     return
   }
-  if (!follow) renderAll({ flash: c.filePath, animate: selected === c.filePath, changeId: c.id })
-  else if (!queueChange(c)) {
-    // waiting its turn: tree and tabs update right away; same file on screen gets the new state
+  if (follow && queueChange(c)) {
+    // shown right away
+  } else {
+    // Not following, or waiting its turn: tree and tabs update right away. The
+    // file on screen is only redrawn when it is the one that changed – reading
+    // a file must not be interrupted by changes elsewhere.
     renderSessions()
     renderList(c.filePath)
     renderJumpbar()
@@ -1835,7 +2081,7 @@ function receive(sid, c) {
   if (selected !== c.filePath) {
     toast(
       `✎ ${esc(split(c.rel).name)} ${kindWord(f, c)} ` +
-        `<span class="plus">+${c.added}</span> <span class="minus">−${c.removed}</span>`,
+        (c.binary ? '' : `<span class="plus">+${c.added}</span> <span class="minus">−${c.removed}</span>`),
     )
   }
   buddy.onChange(c, f, s)

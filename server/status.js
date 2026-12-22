@@ -25,25 +25,29 @@ function statusReport() {
   const major = Number(process.versions.node.split('.')[0])
   add('Node.js', major >= 18 ? 'ok' : 'fail', `Version ${process.versions.node}`, major >= 18 ? '' : 'Install Node.js 18 or newer from nodejs.org.')
 
-  // The only hard requirement: read access to Claude Code's session logs.
+  // Claude Code's session logs: where the session tabs come from. Without
+  // them (Claude Code never ran here) watched folders still work – so missing
+  // logs are nothing wrong, only logs we may not read are.
+  const folders = [...sessions.values()].filter(x => x.kind === 'folder').length
   let logsOk = false
   try {
     fs.readdirSync(PROJECTS)
     logsOk = true
     add('Claude Code logs', 'ok', home(PROJECTS))
   } catch (e) {
-    const missing = e.code === 'ENOENT'
-    add(
-      'Claude Code logs',
-      'fail',
-      missing ? `${home(PROJECTS)} does not exist` : `${home(PROJECTS)} is not readable (${e.code})`,
-      missing
-        ? "Run Claude Code at least once with this user account. If you use CLAUDE_CONFIG_DIR, start Watch 'Em Code with the same variable."
-        : 'Give your user read access to this folder.',
-    )
+    if (e.code === 'ENOENT')
+      add(
+        'Claude Code logs',
+        'idle',
+        `${home(PROJECTS)} does not exist – no Claude Code sessions to show`,
+        folders
+          ? ''
+          : "Using another agent? Press + and choose a folder to watch. For Claude Code: run it once with this user account (with CLAUDE_CONFIG_DIR, start Watch 'Em Code with the same variable).",
+      )
+    else add('Claude Code logs', 'fail', `${home(PROJECTS)} is not readable (${e.code})`, 'Give your user read access to this folder.')
   }
 
-  if (!GIT_ENABLED) add('git', 'idle', 'Turned off (WHC_GIT=0) – only Edit/Write changes are shown')
+  if (!GIT_ENABLED) add('git', 'idle', 'Turned off (WHC_GIT=0) – only Edit/Write changes are shown, folders are compared without git')
   else if (getGitVersion() === '')
     add(
       'git',
@@ -58,7 +62,7 @@ function statusReport() {
   if (logsOk) {
     const files = listSessionFiles()
     const active = files.filter(f => now - f.mtime < ACTIVE_MS).length
-    if (!files.length) add('Sessions', 'fail', 'No session logs found yet', 'Start a Claude Code session on this machine.')
+    if (!files.length) add('Sessions', 'idle', 'No session logs found yet', folders ? '' : 'Start a Claude Code session on this machine, or press + to watch a folder.')
     else if (!active) add('Sessions', 'idle', `${files.length} logs, none active in the last hour`, 'Start or continue a Claude Code session – it shows up automatically.')
     else add('Sessions', 'ok', `${active} active, ${files.length} in total`)
   }
@@ -78,11 +82,10 @@ function statusReport() {
       if (w.error) item('Watching', 'fail', w.error, 'Update Node.js, or remove the folder and add it again.')
       else item('Watching', 'ok', home(s.cwd))
       const roots = s.git.roots.map(r => path.basename(r))
-      if (roots.length)
-        item('Git repos', getGitVersion() ? 'ok' : 'warn', roots.join(', '), getGitVersion() ? '' : 'Install git – changes inside these repos are found through git.')
-      if (!repoFor(s.cwd)) // the folder itself isn't in a repo: snapshot-based
+      if (roots.length) item('Git repos', 'ok', roots.join(', '))
+      if (!w.git || !repoFor(s.cwd)) // not compared through git: a snapshot of the files is the base
         item(
-          'Outside git',
+          w.git ? 'Outside git' : 'Without git',
           w.truncated ? 'warn' : 'ok',
           w.truncated ? 'Too many files – only the first 5,000 were remembered' : w.snapDone ? 'Files remembered as the base for diffs' : 'Reading the folder …',
           w.truncated ? 'For files that weren’t remembered, the first change only sets the base. Watch a smaller folder or use git.' : '',

@@ -8,10 +8,12 @@ const { PUBLIC } = require('./config')
 const { clients } = require('./bus')
 const os = require('os')
 const { sessions, snapshotV2, snapshotV1 } = require('./sessions')
+const { broadcast } = require('./bus')
 const { sessionList, listSessionFiles, pinned, scan } = require('./claude')
 const { refreshUpdate, updateInfo } = require('./update')
 const { statusReport } = require('./status')
 const { addFolder, removeFolder, checkFolder, pickFolder } = require('./folders')
+const { getPrefs, setPrefs } = require('./prefs')
 
 /**
  * Only answer requests addressed to this machine by name or IP. A web page
@@ -41,7 +43,7 @@ function readBody(req) {
     let body = ''
     req.on('data', c => {
       body += c
-      if (body.length > 64 * 1024) req.destroy()
+      if (body.length > 1024 * 1024) req.destroy()
     })
     req.on('end', () => {
       try {
@@ -78,34 +80,55 @@ const server = http.createServer((req, res) => {
     return
   }
 
-  // Watched folders: add (path), remove (id), or let the system's dialog pick one.
-  if (url.pathname === '/folders/add' || url.pathname === '/folders/remove' || url.pathname === '/folders/pick') {
+  // What the page remembers (see prefs.js). Read as a script the page loads
+  // before its own, so it is there from the first line; written by the page.
+  if (url.pathname === '/prefs.js') {
+    res
+      .writeHead(200, { 'Content-Type': TYPES['.js'], 'Cache-Control': 'no-store' })
+      .end(`window.WHC_PREFS = ${JSON.stringify(getPrefs()).replace(/[\u2028\u2029<]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))}\n`)
+    return
+  }
+  if (url.pathname === '/prefs') {
     if (!ours(req)) return json(res, 403, { ok: false, error: 'Not allowed.' })
-    readBody(req).then(async body => {
-      if (url.pathname === '/folders/pick') return json(res, 200, { ok: true, path: await pickFolder() })
-      if (url.pathname === '/folders/remove') return json(res, 200, { ok: removeFolder(String(body.id || '')) })
-      const dir = typeof body.path === 'string' ? body.path.trim().replace(/^~(?=$|[\\/])/, os.homedir()) : ''
-      const error = checkFolder(dir)
-      if (error) return json(res, 400, { ok: false, error })
-      json(res, 200, { ok: true, id: addFolder(dir).id })
-    })
+    readBody(req).then(body => json(res, 200, { ok: setPrefs(body) }))
     return
   }
 
-  // Open (pin) or close (unpin) a session tab. Ids are checked against the logs on disk.
+  // Watched folders: add (path), remove (id), or let the system's dialog pick one.
+  if (url.pathname === '/folders/add' || url.pathname === '/folders/remove' || url.pathname === '/folders/pick') {
+    if (!ours(req)) return json(res, 403, { ok: false, error: 'Not allowed.' })
+    readBody(req)
+      .then(async body => {
+        if (url.pathname === '/folders/pick') return json(res, 200, { ok: true, path: await pickFolder() })
+        if (url.pathname === '/folders/remove') return json(res, 200, { ok: removeFolder(String(body.id || '')) })
+        const dir = typeof body.path === 'string' ? body.path.trim().replace(/^~(?=$|[\\/])/, os.homedir()) : ''
+        const error = checkFolder(dir)
+        if (error) return json(res, 400, { ok: false, error })
+        json(res, 200, { ok: true, id: addFolder(dir).id })
+      })
+      .catch(e => json(res, 500, { ok: false, error: e.message }))
+    return
+  }
+
+  // Open (pin) or close (unpin) session tabs: { ids: [...] }. Ids are checked
+  // against the logs on disk; the ones that don't exist (any more) come back
+  // as `missing`, so the page can forget them.
   if (url.pathname === '/open' || url.pathname === '/close') {
-    const id = url.searchParams.get('id') || ''
-    // Folder tabs are always watched while they exist – nothing to pin.
-    if (sessions.has(id) && sessions.get(id).kind === 'folder') return json(res, 200, { ok: true })
-    const known = /^[\w-]{1,100}$/.test(id) && listSessionFiles().some(f => f.id === id)
-    if (!known) {
-      res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"ok":false}')
-      return
-    }
-    if (url.pathname === '/open') pinned.add(id)
-    else pinned.delete(id)
-    scan()
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}')
+    if (!ours(req)) return json(res, 403, { ok: false, error: 'Not allowed.' })
+    readBody(req).then(body => {
+      const ids = (Array.isArray(body.ids) ? body.ids : []).filter(id => typeof id === 'string').slice(0, 500)
+      const logs = new Set(listSessionFiles().map(f => f.id))
+      const missing = []
+      for (const id of ids) {
+        // Folder tabs are always watched while they exist – nothing to pin.
+        if (sessions.has(id) && sessions.get(id).kind === 'folder') continue
+        if (!logs.has(id)) missing.push(id)
+        else if (url.pathname === '/open') pinned.add(id)
+        else pinned.delete(id)
+      }
+      scan()
+      json(res, 200, { ok: true, missing })
+    })
     return
   }
 
@@ -161,8 +184,6 @@ const server = http.createServer((req, res) => {
 })
 
 // Keeps the connections open.
-setInterval(() => {
-  for (const c of clients) c.res.write(': ping\n\n')
-}, 20000).unref()
+setInterval(() => broadcast(0, '', null), 20000).unref()
 
 module.exports = { server }

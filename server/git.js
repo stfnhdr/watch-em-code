@@ -14,18 +14,11 @@ const { repoFor } = require('./repos')
  * write arrives without the old content and we never saw the file before.
  */
 function committedText(file) {
-  if (!gitVersion) return null
+  if (!gitUsable()) return null
   const root = repoFor(path.dirname(file))
   if (!root) return null
   try {
-    const rel = path.relative(root, file).split(path.sep).join('/')
-    const buf = execFileSync('git', ['--no-optional-locks', 'show', `HEAD:${rel}`], {
-      cwd: root,
-      timeout: 3000,
-      maxBuffer: MAX_AFTER + 1,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
+    const buf = gitNow(root, ['show', `HEAD:${relIn(root, file)}`])
     if (buf.length > MAX_AFTER || buf.includes(0)) return null
     return normText(buf.toString('utf8'))
   } catch {
@@ -33,38 +26,47 @@ function committedText(file) {
   }
 }
 
+/** git, right now (blocks – only for single, quick questions). Throws if git says no. */
+const gitNow = (root, args) =>
+  execFileSync('git', ['--no-optional-locks', ...args], {
+    cwd: root,
+    timeout: 3000,
+    maxBuffer: MAX_AFTER + 1,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  })
+
+/** A file in a commit: text, '' if the commit doesn't have it, null if binary, too large or unknown. */
+function textIn(root, sha, rel) {
+  try {
+    const buf = gitNow(root, ['show', `${sha}:${rel}`])
+    return buf.length > MAX_AFTER || buf.includes(0) ? null : normText(buf.toString('utf8'))
+  } catch {
+    try {
+      return gitNow(root, ['ls-tree', '--name-only', sha, '--', rel]).toString().trim() ? null : ''
+    } catch {
+      return null
+    }
+  }
+}
+
+const relIn = (root, file) => path.relative(root, file).split(path.sep).join('/')
+
 /**
  * The file as it was committed when the session started (the last commit
  * before its first log entry): '' if it didn't exist then, null if unknown.
- * Base for the session diff when the log has no old content (large files,
- * shell edits before the app was running).
+ * Base for the session diff when nothing better is known – the log has no old
+ * content and we never saw the file before (large files, old history).
  */
 function textAtSessionStart(s, file) {
   const root = repoFor(path.dirname(file))
-  if (!root || !s.started) return null
-  const git = args =>
-    execFileSync('git', ['--no-optional-locks', ...args], {
-      cwd: root,
-      timeout: 3000,
-      maxBuffer: MAX_AFTER + 1,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
+  if (!root || !s.started || !gitUsable()) return null
   try {
-    if (!s.startCommit) {
-      const sha = git(['rev-list', '-1', `--before=@${Math.floor(s.started / 1000)}`, 'HEAD']).toString().trim()
-      s.startCommit = new Map()
-      s.startCommit.set(root, sha)
-    } else if (!s.startCommit.has(root)) {
-      s.startCommit.set(root, git(['rev-list', '-1', `--before=@${Math.floor(s.started / 1000)}`, 'HEAD']).toString().trim())
-    }
+    if (!s.startCommit) s.startCommit = new Map()
+    if (!s.startCommit.has(root))
+      s.startCommit.set(root, gitNow(root, ['rev-list', '-1', `--before=@${Math.floor(s.started / 1000)}`, 'HEAD']).toString().trim())
     const sha = s.startCommit.get(root)
-    if (!sha) return null
-    const rel = path.relative(root, file).split(path.sep).join('/')
-    if (!git(['ls-tree', '--name-only', sha, '--', rel]).toString().trim()) return '' // not there yet
-    const buf = git(['show', `${sha}:${rel}`])
-    if (buf.length > MAX_AFTER || buf.includes(0)) return null
-    return normText(buf.toString('utf8'))
+    return sha ? textIn(root, sha, relIn(root, file)) : null
   } catch {
     return null
   }
@@ -73,35 +75,54 @@ function textAtSessionStart(s, file) {
 /**
  * The file in the repo's current HEAD commit: '' if it isn't committed, null
  * outside git or if unknown. Base for "Compare with: Last commit".
+ *
+ * Asked for every file of every tab whenever the page is (re)built, so both
+ * answers are kept: which commit HEAD is (for a moment – a commit is noticed
+ * through repos.js and through the git scans, see forgetHead) and the files
+ * of that commit. After a commit only the files it touched are read again.
  */
-const commitCache = new Map() // "root\0sha\0rel" -> text
+const HEAD_KEEP_MS = 2000
+const HEAD_MAX_FILES = 3000
+const headShas = new Map() // root -> { sha, at }
+const headFiles = new Map() // root -> { sha, texts: Map<rel, text> }
+
+function headSha(root) {
+  const hit = headShas.get(root)
+  if (hit && Date.now() - hit.at < HEAD_KEEP_MS) return hit.sha
+  let sha = ''
+  try {
+    sha = gitNow(root, ['rev-parse', '--verify', '-q', 'HEAD']).toString().trim()
+  } catch {} // no commit yet
+  headShas.set(root, { sha, at: Date.now() })
+  return sha
+}
+
+/** HEAD of this repo moved (or may have): ask again next time. */
+const forgetHead = root => headShas.delete(root)
+
 function headText(file) {
   const root = repoFor(path.dirname(file))
-  if (!root) return null
-  const git = args =>
-    execFileSync('git', ['--no-optional-locks', ...args], {
-      cwd: root,
-      timeout: 3000,
-      maxBuffer: MAX_AFTER + 1,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
-  try {
-    const sha = git(['rev-parse', '--verify', '-q', 'HEAD']).toString().trim()
-    const rel = path.relative(root, file).split(path.sep).join('/')
-    const key = `${root}\0${sha}\0${rel}`
-    if (commitCache.has(key)) return commitCache.get(key)
-    let text = ''
-    if (git(['ls-tree', '--name-only', sha, '--', rel]).toString().trim()) {
-      const buf = git(['show', `${sha}:${rel}`])
-      text = buf.length > MAX_AFTER || buf.includes(0) ? null : normText(buf.toString('utf8'))
+  if (!root || !gitUsable()) return null
+  const sha = headSha(root)
+  if (!sha) return null
+  let known = headFiles.get(root)
+  if (!known || known.sha !== sha) {
+    const texts = new Map()
+    if (known) {
+      // Carry over what the new commit(s) didn't touch.
+      try {
+        const touched = new Set(gitNow(root, ['diff', '--name-only', '--no-renames', '-z', known.sha, sha]).toString().split('\0'))
+        for (const [rel, text] of known.texts) if (!touched.has(rel)) texts.set(rel, text)
+      } catch {}
     }
-    if (commitCache.size > 2000) commitCache.clear()
-    commitCache.set(key, text)
-    return text
-  } catch {
-    return null
+    headFiles.set(root, (known = { sha, texts }))
   }
+  const rel = relIn(root, file)
+  if (known.texts.has(rel)) return known.texts.get(rel)
+  const text = textIn(root, sha, rel)
+  if (known.texts.size >= HEAD_MAX_FILES) known.texts.clear()
+  known.texts.set(rel, text)
+  return text
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +177,6 @@ function findRepos(cwd) {
   return [...out]
 }
 
-
 /** Version of a file in a commit: undefined = not there, null = binary or too large. */
 async function textAt(root, commit, rel) {
   if (!commit) return undefined
@@ -168,4 +188,7 @@ async function textAt(root, commit, rel) {
 
 const getGitVersion = () => gitVersion
 
-module.exports = { GIT_ENABLED, GIT_IDLE_MS, GIT_BUSY_MS, GIT_SETTLE_MS, GIT_MAX_REPOS, SKIP_DIRS, getGitVersion, git, checkGit, findRepos, textAt, committedText, textAtSessionStart, headText }
+/** May git be asked at all? Not when it is turned off (WHC_GIT=0) or known to be missing. */
+const gitUsable = () => GIT_ENABLED && gitVersion !== ''
+
+module.exports = { gitUsable, GIT_ENABLED, GIT_IDLE_MS, GIT_BUSY_MS, GIT_SETTLE_MS, GIT_MAX_REPOS, SKIP_DIRS, getGitVersion, git, checkGit, findRepos, textAt, committedText, textAtSessionStart, headText, headSha, forgetHead }

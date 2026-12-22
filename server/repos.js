@@ -10,8 +10,12 @@ const { broadcast } = require('./bus')
 // We search upwards from the file's folder for the nearest .git – for
 // nested repos and submodules that is automatically the innermost one.
 
-const repos = new Map() // root folder -> { root, name, headFile, branch }
+const repos = new Map() // root folder -> { root, name, headFile, branch, stamp }
 const dirRepo = new Map() // folder -> root folder | null (cache)
+const moved = [] // called with the root when a repo's HEAD moves (commit, checkout, pull, reset …)
+
+/** Tell me when a repo's HEAD moves. */
+const onHeadMoved = fn => moved.push(fn)
 
 function readBranch(headFile) {
   try {
@@ -24,6 +28,31 @@ function readBranch(headFile) {
 }
 
 const repoInfo = r => ({ root: r.root, name: r.name, branch: r.branch })
+
+/**
+ * Changes whenever HEAD moves: git appends to logs/HEAD on every commit,
+ * checkout, pull, reset or rebase. (HEAD itself only changes on a branch
+ * switch; the branch's own file covers repos that keep no reflog.)
+ */
+function headStamp(r) {
+  const gitdir = path.dirname(r.headFile)
+  let stamp = ''
+  let ref = ''
+  try {
+    stamp = fs.readFileSync(r.headFile, 'utf8').trim()
+    ref = (/^ref:\s*(.+)$/.exec(stamp) || [])[1] || ''
+  } catch {}
+  for (const f of [path.join(gitdir, 'logs', 'HEAD'), ref && path.join(gitdir, ref)]) {
+    if (!f) continue
+    try {
+      const st = fs.statSync(f)
+      stamp += `|${st.mtimeMs}:${st.size}`
+    } catch {
+      stamp += '|'
+    }
+  }
+  return stamp
+}
 
 function repoFor(dir) {
   if (!dir) return null
@@ -50,7 +79,8 @@ function repoFor(dir) {
         root = d
         if (!repos.has(d)) {
           const headFile = path.join(gitdir, 'HEAD')
-          const r = { root: d, name: path.basename(d), headFile, branch: readBranch(headFile) }
+          const r = { root: d, name: path.basename(d), headFile, branch: readBranch(headFile), stamp: '' }
+          r.stamp = headStamp(r)
           repos.set(d, r)
           broadcast(2, 'repo', repoInfo(r))
         }
@@ -63,7 +93,21 @@ function repoFor(dir) {
   return root
 }
 
-/** Detect branch switches; occasionally look for new .git folders. */
+/**
+ * Is this repo a linked worktree (`git worktree add`)? Returns the root of
+ * the repo it belongs to, or null. Its .git is a file pointing to
+ * <main>/.git/worktrees/<name>.
+ */
+function worktreeOf(root) {
+  const r = repos.get(root)
+  if (!r) return null
+  const gitdir = path.dirname(r.headFile)
+  const common = path.dirname(path.dirname(gitdir))
+  if (path.basename(path.dirname(gitdir)) !== 'worktrees' || path.basename(common) !== '.git') return null
+  return path.dirname(common)
+}
+
+/** Detect branch switches and commits; occasionally look for new .git folders. */
 let gitTick = 0
 function checkRepos() {
   for (const r of repos.values()) {
@@ -72,8 +116,19 @@ function checkRepos() {
       r.branch = branch
       broadcast(2, 'repo', repoInfo(r))
     }
+    const stamp = headStamp(r)
+    if (stamp !== r.stamp) {
+      r.stamp = stamp
+      for (const fn of moved) {
+        try {
+          fn(r.root)
+        } catch (e) {
+          console.error('after a commit:', e.message)
+        }
+      }
+    }
   }
   if (++gitTick % 15 === 0) dirRepo.clear()
 }
 
-module.exports = { repos, dirRepo, readBranch, repoInfo, repoFor, checkRepos }
+module.exports = { repos, dirRepo, readBranch, repoInfo, repoFor, worktreeOf, checkRepos, onHeadMoved }

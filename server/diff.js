@@ -1,28 +1,41 @@
 'use strict'
 // Line diffs and patches, in the same hunk format as Claude Code's structuredPatch.
 
-
-
-/** Applies a structuredPatch to the old content. */
-function applyPatch(original, hunks) {
+/**
+ * Applies a structuredPatch to the old content – or, with `reverse`, takes it
+ * back out of the new content. Strict: every line the patch expects has to be
+ * where the patch says. If the content isn't the one the patch was made for
+ * (e.g. the file on disk already contains a later edit) the result is null
+ * instead of a file with lines doubled or missing.
+ */
+function applyPatch(original, hunks, reverse = false) {
   const src = original.split('\n')
   const out = []
+  const take = reverse ? '+' : '-' // lines the patch removes from `original`
+  const give = reverse ? '-' : '+' // lines it puts in
   let i = 0 // index into src
   for (const h of hunks) {
-    const start = Math.max(0, h.oldStart - 1 + (h.oldLines === 0 ? 1 : 0))
+    const from = reverse ? h.newStart : h.oldStart
+    const count = reverse ? h.newLines : h.oldLines
+    const start = Math.max(0, from - 1 + (count === 0 ? 1 : 0))
     if (start < i) return null // hunks unsorted or overlapping
     while (i < start && i < src.length) out.push(src[i++])
     for (const l of h.lines) {
-      if (l[0] === '+') out.push(l.slice(1))
-      else if (l[0] === ' ') {
-        out.push(l.slice(1))
+      const sign = l[0]
+      if (sign === give) out.push(l.slice(1))
+      else if (sign === ' ' || sign === take) {
+        if (src[i] !== l.slice(1)) return null // not the content this patch belongs to
+        if (sign === ' ') out.push(src[i])
         i++
-      } else if (l[0] === '-') i++
+      }
     }
   }
   while (i < src.length) out.push(src[i++])
   return out.join('\n')
 }
+
+/** The content before a patch, from the content after it (null if it doesn't fit). */
+const unapplyPatch = (after, hunks) => applyPatch(after, hunks, true)
 
 // ---------------------------------------------------------------------------
 // Line diff, for changes found through git (those have no patch in the log).
@@ -104,4 +117,4 @@ function lineDiff(before, after, ctx = 3) {
   return hunks
 }
 
-module.exports = { applyPatch, lineDiff, toLines, lcsOps }
+module.exports = { applyPatch, unapplyPatch, lineDiff, toLines, lcsOps }

@@ -10,9 +10,12 @@
 //   git.js         asking git: file versions, nested repos
 //   sessions.js    watched sessions and their changes, from any source
 //   claude.js      source: Claude Code session logs
+//   folders.js     source: watched folders
+//   ignore.js      what a watched folder leaves out
 //   shellwatch.js  git fallback for edits made through the shell
 //   update.js      update check against GitHub releases
 //   status.js      status check
+//   prefs.js       what the page remembers (settings, tabs), kept for every window
 //   http.js        HTTP server and endpoints
 //   window.js      opening a window, single-instance check
 //   main.js        start-up

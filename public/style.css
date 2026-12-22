@@ -264,6 +264,16 @@ button {
   line-height: 1;
   visibility: hidden;
 }
+/* a folder tab's × after the first click: "Stop?" – the second click means it */
+.session .close.ask {
+  width: auto;
+  padding: 0 6px;
+  visibility: visible;
+  color: #fff;
+  background: rgb(var(--del));
+  font-size: 11px;
+  font-weight: 600;
+}
 .session:hover .close,
 .session.selected .close {
   visibility: visible;
@@ -271,6 +281,10 @@ button {
 .session .close:hover {
   background: var(--hover);
   color: var(--text);
+}
+.session .close.ask:hover {
+  background: rgb(var(--del));
+  color: #fff;
 }
 /* "+" after the tabs */
 .session-add {
@@ -506,6 +520,15 @@ button {
   justify-content: space-between;
   gap: 10px;
   color: var(--dim);
+}
+/* a setting whose choices need the whole width: label above, choices below */
+.setting.stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.setting.stack .seg button {
+  flex: 1;
 }
 .seg {
   display: flex;
@@ -852,6 +875,13 @@ body.resizing {
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
+/* nothing left to show: committed meanwhile, or changed back */
+.node.even .name,
+.node.even .status,
+.card.even .name,
+.card.even .badge {
+  opacity: 0.55;
+}
 .node .status {
   width: 14px;
   text-align: center;
@@ -864,6 +894,16 @@ body.resizing {
 }
 .status.M {
   color: rgb(var(--mod));
+}
+.status.R {
+  color: rgb(var(--mod));
+}
+.status.D {
+  color: rgb(var(--del));
+}
+.node.D .name {
+  text-decoration: line-through;
+  opacity: 0.6;
 }
 .node.A {
   --tone: var(--add);
